@@ -1,8 +1,13 @@
 package bootstrap
 
 import (
+	"bufio"
+	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -51,6 +56,10 @@ type Config struct {
 func LoadConfig() (*Config, error) {
 	cfg := defaultConfig()
 
+	if err := loadEnvFile(); err != nil {
+		return nil, fmt.Errorf("load env file: %w", err)
+	}
+
 	if path := os.Getenv("CONFIG_FILE"); path != "" {
 		if err := loadYAML(path, cfg); err != nil {
 			return nil, err
@@ -97,6 +106,153 @@ func loadYAML(path string, cfg *Config) error {
 		return err
 	}
 	return yaml.Unmarshal(data, cfg)
+}
+
+func loadEnvFile() error {
+	path := os.Getenv("ENV_FILE")
+	if path != "" {
+		return loadDotEnv(path)
+	}
+
+	path, ok, err := findDefaultEnvFile()
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+
+	return loadDotEnv(path)
+}
+
+func findDefaultEnvFile() (string, bool, error) {
+	dir, err := os.Getwd()
+	if err != nil {
+		return "", false, err
+	}
+
+	for {
+		envPath := filepath.Join(dir, ".env")
+		if _, err := os.Stat(envPath); err == nil {
+			return envPath, true, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", false, err
+		}
+
+		goModPath := filepath.Join(dir, "go.mod")
+		if _, err := os.Stat(goModPath); err == nil {
+			return "", false, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", false, err
+		}
+
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false, nil
+		}
+		dir = parent
+	}
+}
+
+func loadDotEnv(path string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	for lineNumber := 1; scanner.Scan(); lineNumber++ {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "export ")
+
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			return fmt.Errorf("%s:%d: invalid env line", path, lineNumber)
+		}
+
+		key = strings.TrimSpace(key)
+		if key == "" || strings.ContainsAny(key, " \t") {
+			return fmt.Errorf("%s:%d: invalid env key", path, lineNumber)
+		}
+
+		parsedValue, err := parseDotEnvValue(strings.TrimSpace(value))
+		if err != nil {
+			return fmt.Errorf("%s:%d: %w", path, lineNumber, err)
+		}
+
+		if _, exists := os.LookupEnv(key); !exists {
+			if err := os.Setenv(key, parsedValue); err != nil {
+				return fmt.Errorf("%s:%d: set %s: %w", path, lineNumber, key, err)
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func parseDotEnvValue(value string) (string, error) {
+	if value == "" {
+		return "", nil
+	}
+
+	switch value[0] {
+	case '"', '\'':
+		return parseQuotedDotEnvValue(value, value[0])
+	default:
+		return stripDotEnvComment(value), nil
+	}
+}
+
+func parseQuotedDotEnvValue(value string, quote byte) (string, error) {
+	var builder strings.Builder
+	escaped := false
+
+	for i := 1; i < len(value); i++ {
+		char := value[i]
+		if quote == '"' && escaped {
+			switch char {
+			case 'n':
+				builder.WriteByte('\n')
+			case 'r':
+				builder.WriteByte('\r')
+			case 't':
+				builder.WriteByte('\t')
+			default:
+				builder.WriteByte(char)
+			}
+			escaped = false
+			continue
+		}
+		if quote == '"' && char == '\\' {
+			escaped = true
+			continue
+		}
+		if char == quote {
+			trailing := strings.TrimSpace(value[i+1:])
+			if trailing != "" && !strings.HasPrefix(trailing, "#") {
+				return "", fmt.Errorf("unexpected characters after quoted value")
+			}
+			return builder.String(), nil
+		}
+		builder.WriteByte(char)
+	}
+
+	return "", fmt.Errorf("unterminated quoted value")
+}
+
+func stripDotEnvComment(value string) string {
+	for i := 0; i < len(value); i++ {
+		if value[i] == '#' && (i == 0 || value[i-1] == ' ' || value[i-1] == '\t') {
+			return strings.TrimSpace(value[:i])
+		}
+	}
+	return strings.TrimSpace(value)
 }
 
 func applyEnv(cfg *Config) {
