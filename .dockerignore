@@ -1,0 +1,7 @@
+.git
+tmp
+dist
+node_modules
+web/node_modules
+web/dist
+*.log
